@@ -44,7 +44,7 @@ jobs:
       - name: Install video tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y ffmpeg
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
 
       - name: Generate, prepare and publish daily Reel
         run: |
@@ -103,7 +103,8 @@ jobs:
               headers = {
                   "Authorization": "Bearer " + secret,
                   "User-Agent": "VantaBite-Automation/3.2",
-                  "Accept": "application/json"
+                  "Accept": "application/json",
+                  "X-Content-Mode": "stock-v1"
               }
 
               if extra:
@@ -182,171 +183,70 @@ jobs:
               raise SystemExit(0)
 
           if job["state"] == "NEW":
-              print(
-                  "Generating today's image:",
-                  job["dish"]
-              )
+              plan = job.get("stock")
+              if not plan:
+                  raise RuntimeError("Deploy the bright-stock Worker first. No media generated.")
+              print("Real footage:", plan["dish"])
+              print("Footage source:", plan["source"])
+              print("Music:", plan["music"]["title"])
 
-              image = call(
-                  "/daily/image",
-                  "POST",
-                  b"",
-                  binary=True
-              )
+              def download(url, path, maximum):
+                  # Credentials are never sent to a stock or music provider.
+                  request = urllib.request.Request(url, headers={"User-Agent": "VantaBite/4.0"})
+                  with urllib.request.urlopen(request, timeout=240) as response:
+                      data = response.read(maximum + 1)
+                  if len(data) > maximum or len(data) < 10000:
+                      raise RuntimeError("Media download size invalid: " + path)
+                  with open(path, "wb") as output:
+                      output.write(data)
 
-              with open("food.jpg", "wb") as output:
-                  output.write(image)
-
-              # Provider lists these tracks as CC0/public domain.
-              # No music credit is added to the public caption.
-              # Source:
-              # https://script-timer.com/royalty-free-music/
-              tracks = [
-                  {
-                      "title": "Happy Whistling Ukulele",
-                      "url": (
-                          "https://res.cloudinary.com/"
-                          "sw6kwtan/video/upload/"
-                          "fl_attachment%3Ahappy-whistling-ukulele/"
-                          "v1794178776/script-timer/free-music/"
-                          "happy-whistling-ukulele.mp3"
-                      )
-                  },
-                  {
-                      "title": "Ukulele Song",
-                      "url": (
-                          "https://res.cloudinary.com/"
-                          "sw6kwtan/video/upload/"
-                          "fl_attachment%3Aukulele-song/"
-                          "v1794178833/script-timer/free-music/"
-                          "ukulele-song.mp3"
-                      )
-                  }
-              ]
-
-              random.SystemRandom().shuffle(tracks)
-              selected = None
-
-              for track in tracks:
-                  try:
-                      request = urllib.request.Request(
-                          track["url"],
-                          headers={
-                              "User-Agent":
-                                  "VantaBite-Automation/3.2"
-                          }
-                      )
-
-                      with urllib.request.urlopen(
-                          request,
-                          timeout=120
-                      ) as response:
-                          music = response.read()
-
-                      if (
-                          len(music) < 10000 or
-                          music.lstrip().startswith(b"<")
-                      ):
-                          raise ValueError(
-                              "Invalid music download."
-                          )
-
-                      with open("music.mp3", "wb") as output:
-                          output.write(music)
-
-                      subprocess.run([
-                          "ffmpeg",
-                          "-hide_banner",
-                          "-loglevel", "error",
-                          "-xerror",
-                          "-i", "music.mp3",
-                          "-t", "12",
-                          "-f", "null",
-                          "-"
-                      ], check=True)
-
-                      selected = track
-                      break
-
-                  except Exception:
-                      print(
-                          "Could not use:",
-                          track["title"]
-                      )
-
-              if selected is None:
-                  raise RuntimeError(
-                      "No music available. Nothing published."
-                  )
-
+              download(plan["url"], "source.mp4", 250 * 1024 * 1024)
+              download(plan["music"]["url"], "music.mp3", 30 * 1024 * 1024)
+              probe = subprocess.check_output([
+                  "ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", "source.mp4"
+              ])
+              info = json.loads(probe)
+              stream = next(s for s in info["streams"] if s["codec_type"] == "video")
+              width, height = stream["width"], stream["height"]
+              # A portrait crop must retain at least 1080x1920 genuine source pixels.
+              if min(width / 1080, height / 1920) < 1:
+                  raise RuntimeError("Source resolution insufficient for a sharp portrait crop.")
+              duration = 8
+              if float(info["format"]["duration"]) < plan["start"] + duration:
+                  raise RuntimeError("Source clip too short.")
+              with open("hook.txt", "w", encoding="utf-8") as output:
+                  output.write(plan["hook"])
+              font = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
               filters = (
-                  "[0:v]split=2[bg][fg];"
-                  "[bg]scale=1080:1920:"
-                  "force_original_aspect_ratio=increase,"
-                  "crop=1080:1920,setsar=1,"
-                  "boxblur=40:2[background];"
-                  "[fg]scale=1080:1920:"
-                  "force_original_aspect_ratio=decrease,"
-                  "setsar=1[foreground];"
-                  "[background][foreground]"
-                  "overlay=(W-w)/2:(H-h)/2,"
+                  "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
+                  "crop=1080:1920,setsar=1,fps=30,"
+                  f"eq=gamma={plan['gamma']}:brightness=0.015:contrast=1.03:saturation=1.04,"
+                  f"drawtext=fontfile={font}:textfile=hook.txt:expansion=none:"
+                  "fontsize=43:fontcolor=white:x=(w-tw)/2:y=200:"
+                  "shadowcolor=black@0.6:shadowx=2:shadowy=2:enable='lt(t,2)',"
+                  f"drawtext=fontfile={font}:text=VantaBite:fontsize=30:"
+                  "fontcolor=white:x=60:y=1600:shadowcolor=black@0.5:shadowx=1:shadowy=1,"
                   "format=yuv420p[v];"
-                  "[1:a]atrim=duration=12,"
-                  "asetpts=PTS-STARTPTS,"
-                  "volume=0.65,"
-                  "afade=t=in:st=0:d=0.5,"
-                  "afade=t=out:st=10.5:d=1.5[a]"
+                  "[1:a]atrim=duration=8,asetpts=PTS-STARTPTS,volume=0.45,"
+                  "afade=t=in:st=0:d=0.25,afade=t=out:st=7.2:d=0.8[a]"
               )
-
               subprocess.run([
-                  "ffmpeg",
-                  "-hide_banner",
-                  "-loglevel", "error",
-                  "-y",
-                  "-loop", "1",
-                  "-framerate", "30",
-                  "-i", "food.jpg",
-                  "-i", "music.mp3",
-                  "-filter_complex", filters,
-                  "-map", "[v]",
-                  "-map", "[a]",
-                  "-t", "12",
-                  "-r", "30",
-                  "-c:v", "libx264",
-                  "-preset", "fast",
-                  "-crf", "23",
-                  "-pix_fmt", "yuv420p",
-                  "-c:a", "aac",
-                  "-b:a", "128k",
-                  "-ar", "48000",
-                  "-ac", "2",
-                  "-movflags", "+faststart",
-                  "reel.mp4"
+                  "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                  "-ss", str(plan["start"]), "-i", "source.mp4", "-i", "music.mp3",
+                  "-filter_complex", filters, "-map", "[v]", "-map", "[a]",
+                  "-t", "8", "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+                  "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+                  "-ar", "48000", "-ac", "2", "-movflags", "+faststart", "reel.mp4"
               ], check=True)
-
               with open("reel.mp4", "rb") as source:
                   video = source.read()
-
               if len(video) > 20 * 1024 * 1024:
-                  raise RuntimeError(
-                      "Video exceeds 20 MB."
-                  )
-
-              job = call(
-                  "/daily/video",
-                  "POST",
-                  video,
-                  {
-                      "Content-Type": "video/mp4",
-                      "X-Music-Title": selected["title"]
-                  }
-              )["job"]
-
-              summary(
-                  "Fresh Reel prepared with a clean caption. "
-                  "Music selected automatically: " +
-                  selected["title"]
-              )
+                  raise RuntimeError("Video exceeds 20 MB. No upload attempted.")
+              job = call("/daily/video", "POST", video, {
+                  "Content-Type": "video/mp4", "X-Music-Title": plan["music"]["title"]
+              })["job"]
+              summary("Bright real-food Reel prepared. Source: " + plan["source"] +
+                      ". Music: " + plan["music"]["title"])
 
           if job["state"] == "VIDEO_READY":
               # Allow public video storage to propagate before Meta fetches it.
