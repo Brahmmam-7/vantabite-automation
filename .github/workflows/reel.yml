@@ -49,6 +49,10 @@ jobs:
       - name: Generate, prepare and publish daily Reel
         run: |
           python3 - <<'PY'
+          import array
+          import hashlib
+          import math
+          import wave
           import datetime
           import json
           import os
@@ -104,7 +108,7 @@ jobs:
                   "Authorization": "Bearer " + secret,
                   "User-Agent": "VantaBite-Automation/3.2",
                   "Accept": "application/json",
-                  "X-Content-Mode": "stock-v1"
+                  "X-Content-Mode": "discovery-v2"
               }
 
               if extra:
@@ -201,7 +205,41 @@ jobs:
                       output.write(data)
 
               download(plan["url"], "source.mp4", 250 * 1024 * 1024)
-              download(plan["music"]["url"], "music.mp3", 30 * 1024 * 1024)
+              if plan["music"].get("generated"):
+                  # A newly arranged instrumental, not a commercial English song.
+                  rng = random.Random(plan["music"]["seed"])
+                  sr = 32000
+                  duration = int(plan.get("duration", 10))
+                  samples = [0.0] * (sr * duration)
+                  root = rng.choice([48, 50, 53, 55, 57])
+                  chords = rng.choice([[0, 5, 7, 0], [0, 9, 5, 7], [0, 7, 9, 5]])
+                  beat = 60 / rng.choice([90, 96, 100, 108])
+                  def note(at, length, midi, gain):
+                      freq = 440 * 2 ** ((midi - 69) / 12)
+                      start = int(at * sr)
+                      for j in range(min(int(length * sr), len(samples) - start)):
+                          t = j / sr
+                          envelope = min(1, t / 0.008) * math.exp(-4 * t / length)
+                          samples[start + j] += gain * envelope * (math.sin(2*math.pi*freq*t) + 0.18*math.sin(4*math.pi*freq*t))
+                  for k in range(int(duration / beat) + 1):
+                      at = k * beat
+                      chord = root + chords[(k // 4) % 4]
+                      if k % 2 == 0:
+                          for interval in [0, 4, 7]:
+                              note(at, beat * 1.7, chord + interval, 0.10)
+                      note(at, beat * 0.65, chord + rng.choice([12, 16, 19, 24]), 0.12)
+                  peak = max(1, max(abs(s) for s in samples))
+                  pcm = array.array("h", (int(s / peak * 22000) for s in samples))
+                  import sys
+                  if sys.byteorder != "little":
+                      pcm.byteswap()
+                  with wave.open("music.wav", "wb") as music_file:
+                      music_file.setparams((1, 2, sr, 0, "NONE", "not compressed"))
+                      music_file.writeframes(pcm.tobytes())
+                  music_path = "music.wav"
+              else:
+                  download(plan["music"]["url"], "music.mp3", 30 * 1024 * 1024)
+                  music_path = "music.mp3"
               probe = subprocess.check_output([
                   "ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", "source.mp4"
               ])
@@ -211,30 +249,48 @@ jobs:
               # A portrait crop must retain at least 1080x1920 genuine source pixels.
               if min(width / 1080, height / 1920) < 1:
                   raise RuntimeError("Source resolution insufficient for a sharp portrait crop.")
-              duration = 8
+              duration = int(plan.get("duration", 8))
               if float(info["format"]["duration"]) < plan["start"] + duration:
                   raise RuntimeError("Source clip too short.")
+              if plan.get("version") == 2:
+                  raw = subprocess.check_output([
+                      "ffmpeg", "-v", "error", "-i", "source.mp4", "-t", "30",
+                      "-vf", "fps=2,scale=64:64,format=gray", "-f", "rawvideo", "-"
+                  ])
+                  frames = [raw[i:i+4096] for i in range(0, len(raw)-4095, 4096)]
+                  max_start = min(20, float(info["format"]["duration"]) - duration)
+                  choices = []
+                  for i in range(1, len(frames)):
+                      if i / 2 > max_start:
+                          break
+                      brightness = sum(frames[i]) / 4096
+                      motion = sum(abs(a-b) for a,b in zip(frames[i], frames[i-1])) / 4096
+                      if 45 <= brightness <= 225 and motion >= 1:
+                          choices.append((motion, i / 2))
+                  if not choices:
+                      raise RuntimeError("Clip lacks a suitable bright moving opening. Inspect preview/source before publishing.")
+                  plan["start"] = max(choices)[1]
               with open("hook.txt", "w", encoding="utf-8") as output:
                   output.write(plan["hook"])
               font = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
               filters = (
                   "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
                   "crop=1080:1920,setsar=1,fps=30,"
-                  f"eq=gamma={plan['gamma']}:brightness=0.015:contrast=1.03:saturation=1.04,"
+                  f"eq=gamma={plan['gamma']}:brightness=0.008:contrast=1.02:saturation=1.02,"
                   f"drawtext=fontfile={font}:textfile=hook.txt:expansion=none:"
                   "fontsize=43:fontcolor=white:x=(w-tw)/2:y=200:"
                   "shadowcolor=black@0.6:shadowx=2:shadowy=2:enable='lt(t,2)',"
                   f"drawtext=fontfile={font}:text=VantaBite:fontsize=30:"
                   "fontcolor=white:x=60:y=1600:shadowcolor=black@0.5:shadowx=1:shadowy=1,"
                   "format=yuv420p[v];"
-                  "[1:a]atrim=duration=8,asetpts=PTS-STARTPTS,volume=0.45,"
-                  "afade=t=in:st=0:d=0.25,afade=t=out:st=7.2:d=0.8[a]"
+                  f"[1:a]atrim=duration={duration},asetpts=PTS-STARTPTS,volume=0.45,"
+                  f"afade=t=in:st=0:d=0.04,afade=t=out:st={duration-0.4}:d=0.4[a]"
               )
               subprocess.run([
                   "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                  "-ss", str(plan["start"]), "-i", "source.mp4", "-i", "music.mp3",
+                  "-ss", str(plan["start"]), "-i", "source.mp4", "-i", music_path,
                   "-filter_complex", filters, "-map", "[v]", "-map", "[a]",
-                  "-t", "8", "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+                  "-t", str(duration), "-c:v", "libx264", "-preset", "fast", "-crf", "18",
                   "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
                   "-ar", "48000", "-ac", "2", "-movflags", "+faststart", "reel.mp4"
               ], check=True)
@@ -247,6 +303,10 @@ jobs:
               })["job"]
               summary("Bright real-food Reel prepared. Source: " + plan["source"] +
                       ". Music: " + plan["music"]["title"])
+
+          if not publish:
+              summary("Preview ready. No Instagram container or post created by this run. Open the Worker preview or download reel-preview artifact. Existing prepared jobs are preserved.")
+              raise SystemExit(0)
 
           if job["state"] == "VIDEO_READY":
               # Allow public video storage to propagate before Meta fetches it.
@@ -355,3 +415,12 @@ jobs:
               )
           )
           PY
+
+      - name: Save rendered preview
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reel-preview
+          path: reel.mp4
+          if-no-files-found: ignore
+          retention-days: 7
