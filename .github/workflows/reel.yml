@@ -186,7 +186,10 @@ jobs:
               )
               raise SystemExit(0)
 
-          if job["state"] == "NEW":
+          # Try at most five fresh sources; never retry a publish mutation.
+          for candidate_attempt in range(5):
+              if job["state"] != "NEW":
+                  break
               plan = job.get("stock")
               if not plan:
                   raise RuntimeError("Deploy the bright-stock Worker first. No media generated.")
@@ -298,8 +301,8 @@ jobs:
                   f"drawtext=fontfile={font}:text=VantaBite:fontsize=30:"
                   "fontcolor=white:x=60:y=1600:shadowcolor=black@0.5:shadowx=1:shadowy=1,"
                   "format=yuv420p[v];"
-                  f"[1:a]atrim=duration={duration},asetpts=PTS-STARTPTS,volume=0.45,"
-                  f"afade=t=in:st=0:d=0.04,afade=t=out:st={duration-0.4}:d=0.4[a]"
+                  f"[1:a]atrim=duration={duration},asetpts=PTS-STARTPTS,"
+                  f"afade=t=in:st=0:d=0.04,afade=t=out:st={duration-0.4}:d=0.4,loudnorm=I=-16:TP=-1.5:LRA=7[a]"
               )
               subprocess.run([
                   "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
@@ -310,8 +313,12 @@ jobs:
                   "-ar", "48000", "-ac", "2", "-movflags", "+faststart", "reel.mp4"
               ], check=True)
               if quality_error:
-                  summary(quality_error)
-                  raise RuntimeError(quality_error)
+                  summary("Rejected source: " + plan["source"] + ". " + quality_error)
+                  if candidate_attempt == 4:
+                      raise RuntimeError("Five sources failed quality checks. No Reel published; inspect the saved preview.")
+                  call("/daily/reject", "POST", b"", {"X-Asset-ID": plan["id"]})
+                  job = call("/daily/start", "POST", b"")["job"]
+                  continue
               with open("reel.mp4", "rb") as source:
                   video = source.read()
               if len(video) > 20 * 1024 * 1024:
@@ -321,6 +328,7 @@ jobs:
               })["job"]
               summary("Bright real-food Reel prepared. Source: " + plan["source"] +
                       ". Music: " + plan["music"]["title"])
+              break
 
           if not publish:
               summary("Preview ready. No Instagram container or post created by this run. Open the Worker preview or download reel-preview artifact. Existing prepared jobs are preserved.")
